@@ -1,464 +1,359 @@
 """
-Módulo de Base de Datos - Colegio Luisa Cáceres de Arismendi (GACRI)
-Gestión escolar local con SQLite, índices B-tree y disparadores (Triggers).
+Módulo de Base de Datos - Sistema GACRI
+Gestión de asistencia, comunicación y reporte de incidencias sobre PostgreSQL,
+con soporte para variables de entorno (.env), índices B-Tree y triggers PL/pgSQL.
 """
 
-import sqlite3
-import os
+from __future__ import annotations
+
 import hashlib
+import hmac
+import os
+import secrets
+from datetime import date, time
 from pathlib import Path
+from typing import Any
+
+try:
+    from dotenv import load_dotenv
+except ImportError:  # pragma: no cover - fallback si aún no se instala python-dotenv
+    load_dotenv = None
+
+try:
+    import psycopg2
+    from psycopg2.extras import RealDictCursor
+except ImportError:  # pragma: no cover - fallback si aún no se instala psycopg2-binary
+    psycopg2 = None
+    RealDictCursor = None
 
 # Rutas estándar del proyecto
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 DATA_DIR = BASE_DIR / "data"
-DEFAULT_DB_PATH = DATA_DIR / "gacri.db"
+SCHEMA_PATH = DATA_DIR / "schema_postgres.sql"
+
+# Cargar esquema SQL desde la única fuente de verdad (data/schema_postgres.sql)
+SCHEMA_SQL = SCHEMA_PATH.read_text(encoding="utf-8")
 
 
-def hash_password(password: str) -> str:
-    """Genera hash seguro PBKDF2 para contraseñas locales."""
-    salt = b"gacri_salt_luisa_caceres_2026"
-    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 100000).hex()
+def _load_env() -> None:
+    """Carga variables de entorno desde .env en la raíz del proyecto si existe."""
+    if load_dotenv is not None:
+        env_file = BASE_DIR / ".env"
+        if env_file.exists():
+            load_dotenv(dotenv_path=env_file, override=False)
 
 
-def get_connection(db_path: Path | str = DEFAULT_DB_PATH) -> sqlite3.Connection:
+def get_db_config() -> dict[str, Any]:
     """
-    Retorna una conexión configurada con PRAGMA foreign_keys y WAL activo.
+    Obtiene los parámetros de conexión a PostgreSQL desde variables de entorno.
+    Prioriza DATABASE_URL; de lo contrario usa DB_* o PG*.
     """
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON;")
-    conn.execute("PRAGMA journal_mode = WAL;")
-    conn.execute("PRAGMA synchronous = NORMAL;")
+    _load_env()
+
+    database_url = os.getenv("DATABASE_URL")
+    if database_url:
+        return {"dsn": database_url}
+
+    return {
+        "host": os.getenv("DB_HOST", os.getenv("PGHOST", "localhost")),
+        "port": int(os.getenv("DB_PORT", os.getenv("PGPORT", "5432"))),
+        "dbname": os.getenv("DB_NAME", os.getenv("PGDATABASE", "gacri")),
+        "user": os.getenv("DB_USER", os.getenv("PGUSER", "postgres")),
+        "password": os.getenv("DB_PASSWORD", os.getenv("PGPASSWORD", "postgres")),
+        "sslmode": os.getenv("DB_SSLMODE", os.getenv("PGSSLMODE", "prefer")),
+    }
+
+
+def hash_password(password: str, iterations: int = 100_000) -> str:
+    """
+    Genera un hash seguro PBKDF2-HMAC-SHA256 con sal aleatoria por usuario.
+    Formato retornado: pbkdf2_sha256$<iteraciones>$<sal_hex>$<hash_hex>
+    """
+    if not password:
+        raise ValueError("La contraseña no puede estar vacía.")
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt.encode("utf-8"),
+        iterations,
+    ).hex()
+    return f"pbkdf2_sha256${iterations}${salt}${digest}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    """Verifica una contraseña en texto plano contra el hash almacenado."""
+    try:
+        algorithm, iter_str, salt, expected_digest = stored_hash.split("$", 3)
+        if algorithm != "pbkdf2_sha256":
+            return False
+        iterations = int(iter_str)
+    except ValueError:
+        return False
+
+    computed_digest = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        salt.encode("utf-8"),
+        iterations,
+    ).hex()
+    return hmac.compare_digest(computed_digest, expected_digest)
+
+
+def get_connection(dsn: str | None = None, *, autocommit: bool = False):
+    """
+    Retorna una conexión activa a PostgreSQL usando psycopg2 y RealDictCursor
+    para acceder a columnas por nombre (similar a dict).
+    """
+    if psycopg2 is None:
+        raise RuntimeError(
+            "El paquete 'psycopg2-binary' no está instalado. "
+            "Instala las dependencias con: pip install -r requirements.txt"
+        )
+
+    if dsn:
+        conn = psycopg2.connect(dsn, cursor_factory=RealDictCursor)
+    else:
+        config = get_db_config()
+        if "dsn" in config:
+            conn = psycopg2.connect(config["dsn"], cursor_factory=RealDictCursor)
+        else:
+            conn = psycopg2.connect(cursor_factory=RealDictCursor, **config)
+
+    conn.autocommit = autocommit
     return conn
 
 
-SCHEMA_SQL = """
--- ============================================================================
--- 1. MÓDULO: USUARIOS Y ACCESO
--- ============================================================================
-CREATE TABLE IF NOT EXISTS usuarios (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    username TEXT NOT NULL COLLATE NOCASE,
-    password_hash TEXT NOT NULL,
-    rol TEXT NOT NULL CHECK(rol IN ('COORDINADOR', 'ADMINISTRADOR', 'DOCENTE')),
-    nombre_completo TEXT NOT NULL,
-    activo INTEGER NOT NULL DEFAULT 1 CHECK(activo IN (0, 1)),
-    created_at TEXT NOT NULL DEFAULT (DATETIME('now', 'localtime'))
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS uq_idx_usuarios_username 
-ON usuarios(username);
-
--- ============================================================================
--- 2. MÓDULO: DATOS ESCOLARES (DOCENTES, SECCIONES, ESTUDIANTES)
--- ============================================================================
-CREATE TABLE IF NOT EXISTS docentes (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    usuario_id INTEGER UNIQUE REFERENCES usuarios(id) ON DELETE SET NULL,
-    cedula TEXT NOT NULL,
-    nombres TEXT NOT NULL,
-    apellidos TEXT NOT NULL,
-    telefono TEXT,
-    email TEXT,
-    especialidad TEXT,
-    activo INTEGER NOT NULL DEFAULT 1 CHECK(activo IN (0, 1)),
-    created_at TEXT NOT NULL DEFAULT (DATETIME('now', 'localtime'))
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS uq_idx_docentes_cedula 
-ON docentes(cedula);
-
-CREATE INDEX IF NOT EXISTS idx_docentes_activo_apellidos 
-ON docentes(activo, apellidos, nombres);
-
-CREATE TABLE IF NOT EXISTS secciones (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    grado_ano TEXT NOT NULL,
-    seccion TEXT NOT NULL,
-    periodo_academico TEXT NOT NULL,
-    docente_guia_id INTEGER REFERENCES docentes(id) ON DELETE SET NULL,
-    activo INTEGER NOT NULL DEFAULT 1 CHECK(activo IN (0, 1))
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS uq_idx_secciones_clave 
-ON secciones(grado_ano, seccion, periodo_academico);
-
-CREATE INDEX IF NOT EXISTS idx_secciones_periodo_activo 
-ON secciones(periodo_academico, activo);
-
-CREATE TABLE IF NOT EXISTS estudiantes (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    cedula_escolar TEXT NOT NULL,
-    nombres TEXT NOT NULL,
-    apellidos TEXT NOT NULL,
-    fecha_nacimiento TEXT,
-    genero TEXT CHECK(genero IN ('M', 'F')),
-    seccion_id INTEGER NOT NULL REFERENCES secciones(id) ON DELETE RESTRICT,
-    representante_nombre TEXT NOT NULL,
-    representante_telefono TEXT NOT NULL,
-    representante_cedula TEXT,
-    activo INTEGER NOT NULL DEFAULT 1 CHECK(activo IN (0, 1)),
-    created_at TEXT NOT NULL DEFAULT (DATETIME('now', 'localtime'))
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS uq_idx_estudiantes_cedula 
-ON estudiantes(cedula_escolar);
-
--- Índice compuesto para listados rápidos por sección y ordenamiento alfabético
-CREATE INDEX IF NOT EXISTS idx_estudiantes_seccion_activo_apellidos 
-ON estudiantes(seccion_id, activo, apellidos, nombres);
-
--- ============================================================================
--- 3. MÓDULO: ASISTENCIA
--- ============================================================================
-CREATE TABLE IF NOT EXISTS asistencias (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    seccion_id INTEGER NOT NULL REFERENCES secciones(id) ON DELETE RESTRICT,
-    fecha TEXT NOT NULL, -- Formato ISO: YYYY-MM-DD
-    registrado_por INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE RESTRICT,
-    observaciones TEXT,
-    created_at TEXT NOT NULL DEFAULT (DATETIME('now', 'localtime'))
-);
-
--- Solo una lista de asistencia por sección en un día
-CREATE UNIQUE INDEX IF NOT EXISTS uq_idx_asistencias_seccion_fecha 
-ON asistencias(seccion_id, fecha);
-
-CREATE INDEX IF NOT EXISTS idx_asistencias_fecha_seccion 
-ON asistencias(fecha DESC, seccion_id);
-
-CREATE TABLE IF NOT EXISTS asistencia_detalles (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    asistencia_id INTEGER NOT NULL REFERENCES asistencias(id) ON DELETE CASCADE,
-    estudiante_id INTEGER NOT NULL REFERENCES estudiantes(id) ON DELETE RESTRICT,
-    estado TEXT NOT NULL CHECK(estado IN ('PRESENTE', 'AUSENTE', 'JUSTIFICADO', 'RETARDO')),
-    observacion TEXT
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS uq_idx_asistencia_detalles_unica 
-ON asistencia_detalles(asistencia_id, estudiante_id);
-
-CREATE INDEX IF NOT EXISTS idx_asistencia_detalles_estado 
-ON asistencia_detalles(asistencia_id, estado);
-
-CREATE INDEX IF NOT EXISTS idx_asistencia_detalles_estudiante 
-ON asistencia_detalles(estudiante_id, estado);
-
--- ============================================================================
--- 4. MÓDULO: COMUNICACIÓN (HORARIOS, ACTIVIDADES, AVISOS + WHATSAPP)
--- ============================================================================
-CREATE TABLE IF NOT EXISTS comunicaciones (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    tipo TEXT NOT NULL CHECK(tipo IN ('HORARIO', 'ACTIVIDAD', 'AVISO')),
-    titulo TEXT NOT NULL,
-    contenido TEXT NOT NULL,
-    texto_whatsapp TEXT NOT NULL,
-    seccion_id INTEGER REFERENCES secciones(id) ON DELETE CASCADE, -- NULL = Aviso general institucional
-    created_by INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE RESTRICT,
-    fecha_evento TEXT,
-    fecha_publicacion TEXT NOT NULL DEFAULT (DATETIME('now', 'localtime'))
-);
-
-CREATE INDEX IF NOT EXISTS idx_comunicaciones_tipo_fecha 
-ON comunicaciones(tipo, fecha_publicacion DESC);
-
-CREATE INDEX IF NOT EXISTS idx_comunicaciones_seccion 
-ON comunicaciones(seccion_id, fecha_publicacion DESC);
-
--- ============================================================================
--- 5. MÓDULO: INCIDENCIAS
--- ============================================================================
-CREATE TABLE IF NOT EXISTS categorias_incidencias (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    nombre TEXT NOT NULL COLLATE NOCASE,
-    descripcion TEXT,
-    activo INTEGER NOT NULL DEFAULT 1 CHECK(activo IN (0, 1))
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS uq_idx_categorias_nombre 
-ON categorias_incidencias(nombre);
-
-CREATE TABLE IF NOT EXISTS incidencias (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    codigo TEXT NOT NULL,
-    titulo TEXT NOT NULL,
-    descripcion TEXT NOT NULL,
-    ubicacion TEXT NOT NULL,
-    categoria_id INTEGER REFERENCES categorias_incidencias(id) ON DELETE RESTRICT,
-    categoria_sugerida_ia_id INTEGER REFERENCES categorias_incidencias(id) ON DELETE SET NULL,
-    ia_confianza REAL,
-    confirmada_ia INTEGER NOT NULL DEFAULT 0 CHECK(confirmada_ia IN (0, 1)),
-    estado TEXT NOT NULL DEFAULT 'REPORTADA' CHECK(estado IN ('REPORTADA', 'EN_PROCESO', 'RESUELTA', 'DESCARTADA')),
-    prioridad TEXT NOT NULL DEFAULT 'MEDIA' CHECK(prioridad IN ('BAJA', 'MEDIA', 'ALTA', 'URGENTE')),
-    reportado_por INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE RESTRICT,
-    fecha_reporte TEXT NOT NULL DEFAULT (DATETIME('now', 'localtime')),
-    resuelta_en TEXT,
-    notas_resolucion TEXT
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS uq_idx_incidencias_codigo 
-ON incidencias(codigo);
-
-CREATE INDEX IF NOT EXISTS idx_incidencias_estado_fecha 
-ON incidencias(estado, fecha_reporte DESC);
-
-CREATE INDEX IF NOT EXISTS idx_incidencias_categoria_estado 
-ON incidencias(categoria_id, estado);
-
-CREATE INDEX IF NOT EXISTS idx_incidencias_prioridad 
-ON incidencias(prioridad, estado);
-
--- ============================================================================
--- 6. MÓDULO: IA INCIDENCIAS & AUDITORÍA
--- ============================================================================
-CREATE TABLE IF NOT EXISTS auditoria_incidencias (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    incidencia_id INTEGER NOT NULL REFERENCES incidencias(id) ON DELETE CASCADE,
-    estado_anterior TEXT NOT NULL,
-    estado_nuevo TEXT NOT NULL,
-    usuario_id INTEGER REFERENCES usuarios(id) ON DELETE SET NULL,
-    fecha TEXT NOT NULL DEFAULT (DATETIME('now', 'localtime')),
-    observacion TEXT
-);
-
-CREATE INDEX IF NOT EXISTS idx_auditoria_incidencias_rel 
-ON auditoria_incidencias(incidencia_id, fecha DESC);
-
-CREATE TABLE IF NOT EXISTS incidencias_dataset_ml (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    incidencia_id INTEGER REFERENCES incidencias(id) ON DELETE SET NULL,
-    texto_incidencia TEXT NOT NULL,
-    categoria_id INTEGER NOT NULL REFERENCES categorias_incidencias(id) ON DELETE RESTRICT,
-    es_evaluacion INTEGER NOT NULL DEFAULT 0 CHECK(es_evaluacion IN (0, 1)), -- 0=Train, 1=Eval/Test
-    origen TEXT NOT NULL CHECK(origen IN ('SEED_INICIAL', 'CONFIRMACION_HUMANA', 'CORRECCION_HUMANA')),
-    created_at TEXT NOT NULL DEFAULT (DATETIME('now', 'localtime'))
-);
-
-CREATE INDEX IF NOT EXISTS idx_dataset_ml_entrenamiento 
-ON incidencias_dataset_ml(es_evaluacion, categoria_id);
-
--- ============================================================================
--- DISPARADORES (TRIGGERS): AUDITORÍA, VALIDACIÓN Y SINCRONIZACIÓN
--- ============================================================================
-
--- [AUDITORÍA 1]: Historial automático al cambiar de estado una incidencia
-CREATE TRIGGER IF NOT EXISTS trg_auditoria_incidencia_cambio_estado
-AFTER UPDATE OF estado ON incidencias
-FOR EACH ROW
-WHEN OLD.estado != NEW.estado
-BEGIN
-    INSERT INTO auditoria_incidencias (
-        incidencia_id,
-        estado_anterior,
-        estado_nuevo,
-        usuario_id,
-        fecha,
-        observacion
-    ) VALUES (
-        NEW.id,
-        OLD.estado,
-        NEW.estado,
-        NEW.reportado_por,
-        DATETIME('now', 'localtime'),
-        CASE 
-            WHEN NEW.estado = 'RESUELTA' THEN 'Resolución registrada: ' || COALESCE(NEW.notas_resolucion, 'Sin notas')
-            WHEN NEW.estado = 'DESCARTADA' THEN 'Incidencia descartada'
-            ELSE 'Transición de estado a ' || NEW.estado
-        END
-    );
-END;
-
--- [VALIDACIÓN 1]: Bloquear registro de asistencia con fecha futura (INSERT)
-CREATE TRIGGER IF NOT EXISTS trg_valida_asistencia_fecha_futura_ins
-BEFORE INSERT ON asistencias
-FOR EACH ROW
-WHEN NEW.fecha > DATE('now', 'localtime')
-BEGIN
-    SELECT RAISE(ABORT, 'Validación BD: No se permite registrar asistencia con fecha futura.');
-END;
-
--- [VALIDACIÓN 2]: Bloquear actualización de asistencia con fecha futura (UPDATE)
-CREATE TRIGGER IF NOT EXISTS trg_valida_asistencia_fecha_futura_upd
-BEFORE UPDATE OF fecha ON asistencias
-FOR EACH ROW
-WHEN NEW.fecha > DATE('now', 'localtime')
-BEGIN
-    SELECT RAISE(ABORT, 'Validación BD: No se permite registrar asistencia con fecha futura.');
-END;
-
--- [VALIDACIÓN 3]: Estudiante debe pertenecer obligatoriamente a la sección de la asistencia
-CREATE TRIGGER IF NOT EXISTS trg_valida_estudiante_seccion_asistencia
-BEFORE INSERT ON asistencia_detalles
-FOR EACH ROW
-WHEN (SELECT seccion_id FROM estudiantes WHERE id = NEW.estudiante_id) != 
-     (SELECT seccion_id FROM asistencias WHERE id = NEW.asistencia_id)
-BEGIN
-    SELECT RAISE(ABORT, 'Validación BD: El estudiante no pertenece a la sección evaluada en esta asistencia.');
-END;
-
--- [VALIDACIÓN 4]: Bloquear modificación o reapertura de una incidencia DESCARTADA
-CREATE TRIGGER IF NOT EXISTS trg_valida_incidencia_descartada_bloqueo
-BEFORE UPDATE ON incidencias
-FOR EACH ROW
-WHEN OLD.estado = 'DESCARTADA' AND NEW.estado != 'DESCARTADA'
-BEGIN
-    SELECT RAISE(ABORT, 'Validación BD: Una incidencia DESCARTADA es de cierre definitivo y no puede reabrirse.');
-END;
-
--- [VALIDACIÓN 5]: Una incidencia marcada como RESUELTA exige notas de resolución
-CREATE TRIGGER IF NOT EXISTS trg_valida_incidencia_resuelta_notas
-BEFORE UPDATE OF estado ON incidencias
-FOR EACH ROW
-WHEN NEW.estado = 'RESUELTA' AND (NEW.notas_resolucion IS NULL OR LENGTH(TRIM(NEW.notas_resolucion)) = 0)
-BEGIN
-    SELECT RAISE(ABORT, 'Validación BD: Marcar una incidencia como RESUELTA requiere especificar notas de resolución.');
-END;
-
--- [SINCRONIZACIÓN 1]: Fijar timestamp de resolución al pasar a RESUELTA
-CREATE TRIGGER IF NOT EXISTS trg_sync_incidencia_resuelta_timestamp
-AFTER UPDATE OF estado ON incidencias
-FOR EACH ROW
-WHEN NEW.estado = 'RESUELTA' AND NEW.resuelta_en IS NULL
-BEGIN
-    UPDATE incidencias
-    SET resuelta_en = DATETIME('now', 'localtime')
-    WHERE id = NEW.id;
-END;
-
--- [SINCRONIZACIÓN 2]: Al confirmar o corregir sugerencia de IA, alimentar dataset de reentrenamiento
-CREATE TRIGGER IF NOT EXISTS trg_sync_incidencia_confirmada_a_dataset_ml
-AFTER UPDATE OF confirmada_ia, categoria_id ON incidencias
-FOR EACH ROW
-WHEN NEW.confirmada_ia = 1 AND OLD.confirmada_ia = 0 AND NEW.categoria_id IS NOT NULL
-BEGIN
-    INSERT INTO incidencias_dataset_ml (
-        incidencia_id,
-        texto_incidencia,
-        categoria_id,
-        es_evaluacion,
-        origen,
-        created_at
-    ) VALUES (
-        NEW.id,
-        NEW.titulo || '. ' || NEW.descripcion || '. Ubicación: ' || NEW.ubicacion,
-        NEW.categoria_id,
-        0,
-        CASE 
-            WHEN NEW.categoria_sugerida_ia_id = NEW.categoria_id THEN 'CONFIRMACION_HUMANA'
-            ELSE 'CORRECCION_HUMANA'
-        END,
-        DATETIME('now', 'localtime')
-    );
-END;
-"""
-
-
-def seed_initial_data(conn: sqlite3.Connection):
-    """Inserta datos semilla esenciales si la base de datos está vacía."""
-    cursor = conn.cursor()
-
-    # 1. Categorías iniciales de incidencias
-    categorias = [
-        ("Electricidad", "Fallas eléctricas, cableado, interruptores, bombillos, tableros y cortocircuitos."),
-        ("Agua y plomería", "Tuberías rotas, filtraciones, baños inoperativos, falta de agua y bombas."),
-        ("Mobiliario", "Pupitres dañados, escritorios, estanterías, pizarras y sillas rotas."),
-        ("Infraestructura física", "Paredes agrietadas, techos con filtración, pisos dañados, ventanas y rejas."),
-        ("Tecnología y redes", "Fallas en equipos de computación, cableado de red, proyectores o impresoras.")
+def _seed_usuarios_y_categorias(cur) -> tuple[dict[str, int], dict[str, int]]:
+    """Inserta usuarios iniciales (todos los roles) y categorías de incidencias."""
+    usuarios_semilla = [
+        ("V-10000001", "Carlos", "Mendoza", "admin@gacri.edu.ve", hash_password("admin123"), "administrador"),
+        ("V-12345678", "Elena", "Rivas", "coordinacion@gacri.edu.ve", hash_password("coord123"), "coordinador"),
+        ("V-15678901", "Luis", "Fernández", "lfernandez@gacri.edu.ve", hash_password("docente123"), "docente"),
+        ("V-16789012", "Marta", "Castillo", "mcastillo@gacri.edu.ve", hash_password("super123"), "supervisor"),
+        ("V-30111222", "Ana", "Pérez", "aperez@gacri.edu.ve", hash_password("est123"), "estudiante"),
+        ("V-18999000", "José", "Gutiérrez", "jgutierrez@gacri.edu.ve", hash_password("personal123"), "personal"),
     ]
-    cursor.executemany("""
-        INSERT OR IGNORE INTO categorias_incidencias (nombre, descripcion)
-        VALUES (?, ?)
-    """, categorias)
+    for cedula, nombres, apellidos, correo, pwd_hash, rol in usuarios_semilla:
+        cur.execute(
+            """
+            INSERT INTO usuarios (cedula, nombres, apellidos, correo, password_hash, rol, activo)
+            VALUES (%s, %s, %s, %s, %s, %s, TRUE)
+            ON CONFLICT (cedula) DO NOTHING
+            """,
+            (cedula, nombres, apellidos, correo, pwd_hash, rol),
+        )
 
-    # 2. Usuario administrador inicial por defecto (admin / admin123)
-    cursor.execute("SELECT COUNT(*) FROM usuarios")
-    if cursor.fetchone()[0] == 0:
-        cursor.execute("""
-            INSERT INTO usuarios (username, password_hash, rol, nombre_completo, activo)
-            VALUES (?, ?, ?, ?, 1)
-        """, (
-            "admin",
-            hash_password("admin123"),
-            "COORDINADOR",
-            "Coordinación General - Luisa Cáceres de Arismendi"
-        ))
+    cur.execute("SELECT id, rol FROM usuarios")
+    users_by_role = {row["rol"]: row["id"] for row in cur.fetchall()}
 
-    # 3. Datos iniciales curados para el clasificador supervisado (Train y Test)
-    cursor.execute("SELECT COUNT(*) FROM incidencias_dataset_ml")
-    if cursor.fetchone()[0] == 0:
-        # Obtener mapeo de categorias
-        cursor.execute("SELECT id, nombre FROM categorias_incidencias")
-        cat_map = {row["nombre"]: row["id"] for row in cursor.fetchall()}
+    categorias = [
+        ("Infraestructura", "Paredes, techos, pisos, puertas, ventanas y áreas comunes."),
+        ("Equipos", "Computadoras, proyectores, impresoras, mobiliario y equipos de laboratorio."),
+        ("Redes", "Conectividad Wi-Fi, cableado estructurado, switches y acceso a internet."),
+        ("Servicios Básicos", "Electricidad, agua potable, plomería, iluminación y climatización."),
+        ("Seguridad", "Cerraduras, iluminación exterior, cámaras, extintores y control de acceso."),
+    ]
+    for nombre, descripcion in categorias:
+        cur.execute(
+            """
+            INSERT INTO categorias_incidencias (nombre, descripcion, activo)
+            VALUES (%s, %s, TRUE)
+            ON CONFLICT (LOWER(nombre)) DO NOTHING
+            """,
+            (nombre, descripcion),
+        )
 
-        dataset_semilla = [
-            # Electricidad
-            ("Cortocircuito en el enchufe del laboratorio de computación", cat_map["Electricidad"], 0),
-            ("Bombillo quemado y cables expuestos en pasillo planta alta", cat_map["Electricidad"], 0),
-            ("Breaker de la sala de profesores se salta continuamente", cat_map["Electricidad"], 0),
-            ("Falla de corriente en enchufes del salón 4B", cat_map["Electricidad"], 1),
-            ("Lámpara fluorescente parpadea y huele a quemado", cat_map["Electricidad"], 1),
+    cur.execute("SELECT id, nombre FROM categorias_incidencias")
+    categories_by_name = {row["nombre"]: row["id"] for row in cur.fetchall()}
+    return users_by_role, categories_by_name
 
-            # Agua y plomería
-            ("Tubería de agua rota con bote constante en el baño de niñas", cat_map["Agua y plomería"], 0),
-            ("Lavamanos desbordado y drenaje obstruido en piso 1", cat_map["Agua y plomería"], 0),
-            ("Bomba de agua hace ruido extraño y no sube agua a los tanques", cat_map["Agua y plomería"], 0),
-            ("Fuga de agua potable bajo el lavaplatos de la cantina", cat_map["Agua y plomería"], 1),
-            ("Inodoro trancado en el baño de docentes", cat_map["Agua y plomería"], 1),
 
-            # Mobiliario
-            ("Cinco pupitres con tablones partidos y tornillos salidos", cat_map["Mobiliario"], 0),
-            ("Pizarra acrílica desprendida de la pared en el aula 2A", cat_map["Mobiliario"], 0),
-            ("Silla de oficina del coordinador tiene la base rota", cat_map["Mobiliario"], 0),
-            ("Escritorio de docente inestable y gaveta trabada", cat_map["Mobiliario"], 1),
-            ("Estantería de la biblioteca a punto de caerse por pata rota", cat_map["Mobiliario"], 1),
+def seed_initial_data(conn) -> None:
+    """
+    Inserta datos semilla de prueba en todos los módulos y ejercita los triggers
+    de validación, auditoría y sincronización automática.
+    """
+    with conn.cursor() as cur:
+        users, cats = _seed_usuarios_y_categorias(cur)
 
-            # Infraestructura física
-            ("Grieta pronunciada en la pared del salón 3C", cat_map["Infraestructura física"], 0),
-            ("Filtración de lluvia por el techo del auditorio escolar", cat_map["Infraestructura física"], 0),
-            ("Cerradura rota y puerta trabada en la entrada principal", cat_map["Infraestructura física"], 0),
-            ("Hueco en el piso de la cancha deportiva genera tropiezos", cat_map["Infraestructura física"], 1),
-            ("Vidrio de ventana roto en planta baja tras pelotazo", cat_map["Infraestructura física"], 1),
+        # 1. Jornadas (ejercita trg_validar_jornada)
+        cur.execute("SELECT COUNT(*) AS total FROM jornadas")
+        if cur.fetchone()["total"] == 0:
+            hoy = date.today()
+            cur.execute(
+                """
+                INSERT INTO jornadas (nombre, tipo, fecha, hora_inicio, hora_fin, ubicacion, responsable_id, estado, activa)
+                VALUES
+                    (%s, 'clase', %s, %s, %s, %s, %s, 'en_curso', TRUE),
+                    (%s, 'turno', %s, %s, %s, %s, %s, 'programada', TRUE)
+                RETURNING id
+                """,
+                (
+                    "Clase de Informática - 3er Año A", hoy, time(7, 30), time(9, 0), "Laboratorio 1", users["docente"],
+                    "Turno Matutino - Mantenimiento y Control", hoy, time(7, 0), time(13, 0), "Planta Baja", users["supervisor"],
+                ),
+            )
+            jornadas_ids = [row["id"] for row in cur.fetchall()]
+            jornada_clase_id, jornada_turno_id = jornadas_ids[0], jornadas_ids[1]
 
-            # Tecnología y redes
-            ("Computadora no enciende en dirección administrativa", cat_map["Tecnología y redes"], 0),
-            ("Cable de red roto sin conexión a internet en coordinación", cat_map["Tecnología y redes"], 0),
-            ("Proyector multimedia no reconoce la señal de video", cat_map["Tecnología y redes"], 0),
-            ("Impresora de secretaría atascada y no toma las hojas", cat_map["Tecnología y redes"], 1),
-            ("Monitor parpadea y muestra líneas horizontales", cat_map["Tecnología y redes"], 1),
-        ]
+            # 2. Asistencias (ejercita trg_validar_asistencia, trg_auditoria_asistencias y trg_notificar_asistencia_evento)
+            cur.execute(
+                """
+                INSERT INTO asistencias (usuario_id, jornada_id, estado, observaciones)
+                VALUES
+                    (%s, %s, 'presente', 'Ingreso puntual al laboratorio'),
+                    (%s, %s, 'ausente', 'Sin registro en control de entrada'),
+                    (%s, %s, 'retardo', 'Retraso de 15 minutos reportado')
+                RETURNING id, usuario_id, estado
+                """,
+                (
+                    users["estudiante"], jornada_clase_id,
+                    users["personal"], jornada_turno_id,
+                    users["docente"], jornada_turno_id,
+                ),
+            )
+            asistencias_rows = cur.fetchall()
+            asistencia_ausente_id = next(r["id"] for r in asistencias_rows if r["estado"] == "ausente")
+            asistencia_retardo_id = next(r["id"] for r in asistencias_rows if r["estado"] == "retardo")
 
-        cursor.executemany("""
-            INSERT INTO incidencias_dataset_ml (texto_incidencia, categoria_id, es_evaluacion, origen)
-            VALUES (?, ?, ?, 'SEED_INICIAL')
-        """, dataset_semilla)
+            # 3. Justificativos: uno aprobado (actualiza asistencia a 'justificado') y otro pendiente
+            cur.execute(
+                """
+                INSERT INTO justificativos (asistencia_id, motivo, soporte_url, estado)
+                VALUES
+                    (%s, 'Reposo médico ambulatorio emitido el mismo día.', 'https://intranet.gacri.edu.ve/soportes/just-001.pdf', 'pendiente'),
+                    (%s, 'Falla de transporte público en avenida principal.', 'https://intranet.gacri.edu.ve/soportes/just-002.pdf', 'pendiente')
+                RETURNING id
+                """,
+                (asistencia_ausente_id, asistencia_retardo_id),
+            )
+            justificativo_aprobable_id = cur.fetchall()[0]["id"]
+
+            # Al aprobar: trg_validar_revision_justificativo + trg_sync_justificativo_estado + trg_auditoria_justificativos
+            cur.execute(
+                """
+                UPDATE justificativos
+                   SET estado = 'aprobado',
+                       revisado_por = %s,
+                       comentario_revision = 'Constancia médica verificada por coordinación.'
+                 WHERE id = %s
+                """,
+                (users["administrador"], justificativo_aprobable_id),
+            )
+
+        # 4. Comunicados y Mensajería interna (ejercita trg_notificar_mensaje_nuevo)
+        cur.execute("SELECT COUNT(*) AS total FROM comunicados")
+        if cur.fetchone()["total"] == 0:
+            cur.execute(
+                """
+                INSERT INTO comunicados (titulo, contenido, autor_id, prioridad, fecha_expiracion, activo)
+                VALUES
+                    ('Bienvenida al Sistema GACRI', 'El registro de asistencia e incidencias opera ahora sobre PostgreSQL.', %s, 'alta', CURRENT_TIMESTAMP + INTERVAL '30 days', TRUE),
+                    ('Mantenimiento Eléctrico Preventivo', 'Se realizará revisión de tableros eléctricos este viernes de 14:00 a 16:00.', %s, 'urgente', CURRENT_TIMESTAMP + INTERVAL '7 days', TRUE)
+                """,
+                (users["coordinador"], users["administrador"]),
+            )
+
+        cur.execute("SELECT COUNT(*) AS total FROM mensajes")
+        if cur.fetchone()["total"] == 0:
+            cur.execute(
+                """
+                INSERT INTO mensajes (remitente_id, destinatario_id, asunto, mensaje)
+                VALUES
+                    (%s, %s, 'Planificación semanal de laboratorio', 'Por favor confirmar disponibilidad del Laboratorio 1 para el jueves.'),
+                    (%s, %s, 'Revisión de justificativo', 'Tu constancia fue recibida y procesada correctamente.')
+                """,
+                (users["coordinador"], users["docente"], users["supervisor"], users["personal"]),
+            )
+
+        # 5. Incidencias (ejercita trg_validar_incidencia, trg_sync_incidencia_historial_notificacion y trg_auditoria_incidencias)
+        cur.execute("SELECT COUNT(*) AS total FROM incidencias")
+        if cur.fetchone()["total"] == 0:
+            cur.execute(
+                """
+                INSERT INTO incidencias (
+                    codigo_ticket, titulo, descripcion, ubicacion,
+                    categoria_id, reportado_por, asignado_a, prioridad, estado
+                )
+                VALUES
+                    ('INC-2026-0001', 'Cortocircuito en toma del Laboratorio 1', 'Chispazo al conectar el proyector multimedia.', 'Laboratorio 1 - Piso 2', %s, %s, %s, 'alta', 'abierta'),
+                    ('INC-2026-0002', 'Sin conexión Wi-Fi en Coordinación', 'El punto de acceso perdió enlace con el switch principal.', 'Oficina de Coordinación', %s, %s, %s, 'critica', 'abierta'),
+                    ('INC-2026-0003', 'Cerradura trabada en depósito', 'La puerta del depósito de materiales requiere reemplazo de cilindro.', 'Planta Baja - Ala Norte', %s, %s, NULL, 'media', 'abierta')
+                RETURNING id, codigo_ticket
+                """,
+                (
+                    cats["Servicios Básicos"], users["docente"], users["personal"],
+                    cats["Redes"], users["coordinador"], users["supervisor"],
+                    cats["Seguridad"], users["estudiante"],
+                ),
+            )
+            inc_map = {row["codigo_ticket"]: row["id"] for row in cur.fetchall()}
+
+            # Transición a en_proceso (registra historial + notificación + auditoría)
+            cur.execute(
+                "UPDATE incidencias SET estado = 'en_proceso' WHERE id = %s",
+                (inc_map["INC-2026-0001"],),
+            )
+
+            # Transición a resuelta con comentario obligatorio (valida comentario + fija fecha_cierre + historial + notificación)
+            cur.execute(
+                """
+                UPDATE incidencias
+                   SET estado = 'resuelta',
+                       comentario_resolucion = 'Se sustituyó el cable UTP dañado y se reinició el switch principal.'
+                 WHERE id = %s
+                """,
+                (inc_map["INC-2026-0002"],),
+            )
 
     conn.commit()
 
 
-def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> sqlite3.Connection:
-    """Inicializa el esquema completo de la base de datos y datos semilla."""
-    conn = get_connection(db_path)
-    with conn:
-        conn.executescript(SCHEMA_SQL)
-        seed_initial_data(conn)
-    return conn
+def init_db(dsn: str | None = None, *, with_seed: bool = True):
+    """
+    Inicializa el esquema completo en PostgreSQL (tablas, índices, funciones y triggers)
+    y carga los datos semilla iniciales si with_seed=True.
+    """
+    conn = get_connection(dsn)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(SCHEMA_SQL)
+        conn.commit()
+        if with_seed:
+            seed_initial_data(conn)
+        return conn
+    except Exception:
+        conn.rollback()
+        conn.close()
+        raise
 
 
 if __name__ == "__main__":
-    print(f"[*] Inicializando base de datos en: {DEFAULT_DB_PATH}")
+    config = get_db_config()
+    target = config.get("dsn") or f"{config['user']}@{config['host']}:{config['port']}/{config['dbname']}"
+    print(f"[*] Inicializando base de datos PostgreSQL en: {target}")
     connection = init_db()
-    print("[+] Tablas, índices y triggers creados exitosamente.")
-    
-    # Verificación rápida de tablas creadas
-    cur = connection.cursor()
-    cur.execute("SELECT name, type FROM sqlite_master WHERE type IN ('table', 'index', 'trigger') ORDER BY type, name")
-    items = cur.fetchall()
-    
-    counts = {"table": 0, "index": 0, "trigger": 0}
-    for item in items:
-        if not item["name"].startswith("sqlite_"):
-            counts[item["type"]] += 1
-            
-    print(f"[+] Resumen: {counts['table']} tablas, {counts['index']} índices, {counts['trigger']} disparadores.")
-    connection.close()
+    try:
+        with connection.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    (SELECT COUNT(*) FROM information_schema.tables
+                     WHERE table_schema = 'public' AND table_type = 'BASE TABLE') AS tablas,
+                    (SELECT COUNT(*) FROM pg_indexes
+                     WHERE schemaname = 'public') AS indices,
+                    (SELECT COUNT(*) FROM pg_trigger t
+                     JOIN pg_class c ON c.oid = t.tgrelid
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     WHERE n.nspname = 'public' AND NOT t.tgisinternal) AS triggers
+                """
+            )
+            stats = cur.fetchone()
+        print("[+] Esquema, índices y triggers creados exitosamente.")
+        print(
+            f"[+] Resumen: {stats['tablas']} tablas, "
+            f"{stats['indices']} índices, {stats['triggers']} disparadores."
+        )
+    finally:
+        connection.close()

@@ -1,21 +1,25 @@
 from .database import (
     BASE_DIR,
     DATA_DIR,
-    DEFAULT_DB_PATH,
-    get_connection,
-    init_db,
-    hash_password,
+    SCHEMA_PATH,
     SCHEMA_SQL,
-    seed_initial_data
+    get_connection,
+    get_db_config,
+    hash_password,
+    init_db,
+    seed_initial_data,
+    verify_password,
 )
 
 __all__ = [
     "BASE_DIR",
     "DATA_DIR",
-    "DEFAULT_DB_PATH",
-    "get_connection",
-    "init_db",
-    "hash_password",
+    "SCHEMA_PATH",
     "SCHEMA_SQL",
-    "seed_initial_data"
+    "get_connection",
+    "get_db_config",
+    "hash_password",
+    "init_db",
+    "seed_initial_data",
+    "verify_password",
 ]

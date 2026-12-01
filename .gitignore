@@ -1,0 +1,13 @@
+# Entorno y secretos locales
+.env
+.venv/
+venv/
+
+# Cachés de Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Bases de datos locales antiguas / temporales
+data/*.db
+data/*.sqlite
